@@ -50,6 +50,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader, is_pp_missing_parameter
 from vllm.sequence import IntermediateTensors
 
+from vllm_omni.diffusion.cache.cachedit import set_separate_cfg
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
@@ -2217,6 +2218,8 @@ class Cosmos3OmniDiffusersPipeline(
 
         scheduler = build_robolab_unipc_scheduler(num_inference_steps, flow_shift_target, self.device)
         trajectory = self._new_trajectory(sp)
+        # Cache-DiT counts steps by forward parity; diffuse() runs CFG only when guidance_scale > 1.
+        set_separate_cfg(self.transformer, guidance_scale > 1.0)
         _, action_latents = self.diffuse(
             latents=latents,
             timesteps=scheduler.timesteps,
@@ -4033,6 +4036,9 @@ class Cosmos3OmniDiffusersPipeline(
             raise NotImplementedError(
                 "Cosmos3 transfer inference is not supported together with pipeline parallelism; disable one of them."
             )
+        # Transfer runs a varying number of CFG branches per step, so it keeps the static
+        # has_separate_cfg=True that a previous request without CFG may have turned off.
+        set_separate_cfg(self.transformer, True)
         input_frames = None
         if transfer_video_tensor is not None:
             input_frames = normalized_video_to_uint8_cthw(transfer_video_tensor)
@@ -4682,6 +4688,10 @@ class Cosmos3OmniDiffusersPipeline(
                 action_start_frame_offset=action_offset,
                 action_fps=float(self._get_sp_param(sp, "action_fps", frame_rate) or frame_rate),
             )
+
+        # Cache-DiT counts steps by forward parity; diffuse() runs CFG only when guidance_scale > 1.
+        # Set it once per request: it rebuilds the cache context, so not per serial T2I output.
+        set_separate_cfg(self.transformer, guidance_scale > 1.0)
 
         def _run_diffusion(start_latents):
             self._set_timesteps(

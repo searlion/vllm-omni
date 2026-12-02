@@ -3750,6 +3750,175 @@ def test_diffuse_keeps_paired_cfg_when_cache_dit_active(make_cosmos3_pipeline) -
     torch.testing.assert_close(result, torch.full_like(latents, 6.0))
 
 
+@pytest.mark.parametrize(
+    ("is_distilled_model", "requests"),
+    [
+        # (requested guidance_scale, transformer forwards per denoise step)
+        (False, [(1.0, 1), (4.0, 2), (1.0, 1)]),
+        # Distilled checkpoints override any guidance_scale to 1.0.
+        (True, [(4.0, 1)]),
+    ],
+    ids=["cfg_off_on_off", "distilled"],
+)
+def test_forward_cache_dit_counts_denoise_steps_with_and_without_cfg(
+    make_cosmos3_pipeline, tiny_real_cosmos3_transformer, is_distilled_model, requests
+) -> None:
+    """Regression test for https://github.com/vllm-project/vllm-omni/issues/9826.
+
+    Cache-DiT tells the cond and uncond passes apart only by transformer-forward
+    parity. A request without CFG runs one forward per step, so Cache-DiT must
+    not count it as half as many steps.
+    """
+    from vllm_omni.diffusion.cache.cachedit import CacheDiTBackend
+    from vllm_omni.diffusion.models.schedulers.scheduling_flow_match_euler_discrete import (
+        FlowMatchEulerDiscreteScheduler,
+    )
+    from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
+        FlowUniPCMultistepScheduler,
+    )
+
+    steps = 4
+    model = tiny_real_cosmos3_transformer
+    pipeline = make_cosmos3_pipeline()
+    pipeline.transformer = model
+    pipeline.is_distilled_model = is_distilled_model
+    if is_distilled_model:
+        pipeline.scheduler = FlowMatchEulerDiscreteScheduler(stochastic_sampling=True)
+        pipeline._scheduler_init_t_list = [1.0, 0.75, 0.5, 0.25]
+    else:
+        pipeline.scheduler = FlowUniPCMultistepScheduler(
+            shift=1.0, use_dynamic_shifting=False, prediction_type="flow_prediction"
+        )
+    initial_latents = torch.randn(1, 2, 1, 2, 2)
+    pipeline._format_and_tokenize_prompts = lambda *args, **kwargs: (
+        torch.tensor([[1, 2, 3]]),
+        torch.ones(1, 3, dtype=torch.long),
+        torch.tensor([[4, 5]]),
+        torch.ones(1, 2, dtype=torch.long),
+    )
+    pipeline._prepare_latents = lambda *args, **kwargs: initial_latents.clone()
+    denoised: list[torch.Tensor] = []
+
+    def _record_latents(latents: torch.Tensor) -> torch.Tensor:
+        denoised.append(latents)
+        return latents
+
+    pipeline._decode_latents = _record_latents
+
+    def run_request(guidance_scale: float) -> torch.Tensor:
+        sampling_params = make_sampling_params(
+            num_inference_steps=steps, guidance_scale=guidance_scale, guidance_scale_provided=True
+        )
+        pipeline.forward(make_request_batch({"prompt": "a robot", "modalities": ["image"]}, sampling_params))
+        return denoised.pop()
+
+    with torch.inference_mode():
+        uncached = {guidance_scale: run_request(guidance_scale) for guidance_scale, _ in requests}
+        # Warm-up covers every step, so Cache-DiT never skips one and the results must match the uncached runs.
+        backend = CacheDiTBackend({"max_warmup_steps": steps})
+        backend.enable(pipeline)
+        try:
+            for guidance_scale, forwards_per_step in requests:
+                backend.refresh(pipeline, steps, verbose=False)
+                torch.testing.assert_close(run_request(guidance_scale), uncached[guidance_scale])
+                (context_name,) = model._context_names
+                context = model._context_manager.get_context(context_name)
+                assert context.transformer_executed_steps == forwards_per_step * steps
+                assert context.executed_steps == steps
+        finally:
+            backend.disable(pipeline)
+
+
+def test_forward_transfer_restores_cache_dit_separate_cfg(make_cosmos3_pipeline, monkeypatch) -> None:
+    """Transfer keeps the static separate-CFG setting after a request without CFG changed it."""
+    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3
+    from vllm_omni.diffusion.models.cosmos3.transfer import Cosmos3TransferConfig
+
+    class StopAfterSetSeparateCfgError(Exception):
+        pass
+
+    calls: list[tuple[nn.Module, bool]] = []
+
+    def fake_set_separate_cfg(transformer: nn.Module, do_true_cfg: bool) -> None:
+        calls.append((transformer, do_true_cfg))
+        raise StopAfterSetSeparateCfgError
+
+    monkeypatch.setattr(pipeline_cosmos3, "set_separate_cfg", fake_set_separate_cfg)
+    pipeline = make_cosmos3_pipeline()
+    with pytest.raises(StopAfterSetSeparateCfgError):
+        pipeline._forward_transfer(
+            prompt="a robot",
+            negative_prompt="",
+            sp=make_sampling_params(),
+            transfer_config=Cosmos3TransferConfig(),
+            transfer_video_tensor=None,
+            transfer_input_fps=None,
+        )
+
+    assert calls == [(pipeline.transformer, True)]
+
+
+@pytest.mark.parametrize(("guidance_scale", "separate_cfg"), [(1.0, False), (3.0, True)])
+def test_forward_robolab_sets_cache_dit_separate_cfg(
+    make_cosmos3_pipeline, monkeypatch, guidance_scale, separate_cfg
+) -> None:
+    """RoboLab sets the separate-CFG flag from its own guidance_scale, as forward() does."""
+    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3
+
+    class StopAfterSetSeparateCfgError(Exception):
+        pass
+
+    calls: list[tuple[nn.Module, bool]] = []
+
+    def fake_set_separate_cfg(transformer: nn.Module, do_true_cfg: bool) -> None:
+        calls.append((transformer, do_true_cfg))
+        raise StopAfterSetSeparateCfgError
+
+    monkeypatch.setattr(pipeline_cosmos3, "set_separate_cfg", fake_set_separate_cfg)
+    monkeypatch.setattr(
+        pipeline_cosmos3, "build_robolab_unipc_scheduler", lambda num_steps, shift, device: StubScheduler()
+    )
+    pipeline = make_cosmos3_pipeline()
+    pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=4)
+    pipeline._format_and_tokenize_prompts = lambda *args, **kwargs: (_ids(2), _mask(), _ids(1), _mask())
+    pipeline._prepare_action_latents = lambda **kwargs: (
+        torch.zeros(1, 2, 4),
+        torch.ones(1, 2, 1),
+        torch.zeros(1, 2, 4),
+        2,
+    )
+    pipeline._prepare_latents_action_video = lambda *args, **kwargs: (
+        torch.zeros(1, 2, 1, 1, 1),
+        torch.ones(1, 1, 1, 1, 1),
+        torch.zeros(1, 2, 1, 1, 1),
+    )
+    inputs = pipeline_cosmos3.RoboLabPolicyInputs(
+        prompt="Pick the cube.",
+        video_tensor=torch.zeros(1, 3, 3, 16, 16),
+        action_tensor=torch.zeros(2, 2),
+        action_condition_indexes=[0],
+        action_start_frame_offset=1,
+        raw_action_dim=2,
+        domain_id=7,
+        fps=15.0,
+        height=16,
+        width=16,
+        image_size=None,
+        num_frames=3,
+        num_inference_steps=4,
+        guidance_scale=guidance_scale,
+        flow_shift=5.0,
+        seed=11,
+        history_length=1,
+        action_space="joint_pos",
+        observation={},
+    )
+    with pytest.raises(StopAfterSetSeparateCfgError):
+        pipeline._forward_robolab_policy(make_sampling_params(), inputs, 0.0)
+
+    assert calls == [(pipeline.transformer, separate_cfg)]
+
+
 class TestForwardRouting:
     def _install_forward_stubs(self, pipeline):
         captured: dict[str, Any] = {"diffuse_calls": [], "prepare_calls": []}
